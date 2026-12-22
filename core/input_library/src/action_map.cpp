@@ -1,5 +1,7 @@
 /* ============================================================================
  * Basicengine - input: action bindings implementation
+ * ----------------------------------------------------------------------------
+ * Pure C++17, no OS / JNI / Win32 / Cocoa / Metal / ObjC headers (Rule 1).
  * ========================================================================== */
 
 #include "be/input/action_map.hpp"
@@ -16,6 +18,10 @@ namespace {
 // Very negative sentinel so "lastPressAge" behaves as "infinity" until a
 // real press happens. Chosen to be finite to avoid NaN in arithmetic.
 constexpr float kNeverPressedTime = -1.0e9f;
+
+inline bool hasBeenPressed(float lastPressTime) {
+    return lastPressTime > kNeverPressedTime * 0.5f;
+}
 
 } // namespace
 
@@ -104,35 +110,34 @@ void ActionMap::evalBinding(const ActionBinding& b,
     }
     case BindingType::GamepadButton: {
         if (b.gamepadIndex < 0) {
+            // "Any connected pad" semantics.
             for (int i = 0; i < BE_MAX_GAMEPADS; ++i) {
                 if (!tg.gamepadConnected(i)) continue;
                 if (tg.gamepadButtonDown(i, b.button)) {
-                    outDown = true;
+                    outDown  = true;
                     outValue = 1.0f;
                 }
                 if (tg.gamepadButtonPressed(i, b.button))  outPressed  = true;
                 if (tg.gamepadButtonReleased(i, b.button)) outReleased = true;
             }
-        } else {
-            if (tg.gamepadConnected(b.gamepadIndex)) {
-                outDown     = tg.gamepadButtonDown(b.gamepadIndex, b.button);
-                outPressed  = tg.gamepadButtonPressed(b.gamepadIndex, b.button);
-                outReleased = tg.gamepadButtonReleased(b.gamepadIndex, b.button);
-                outValue    = outDown ? 1.0f : 0.0f;
-            }
+        } else if (tg.gamepadConnected(b.gamepadIndex)) {
+            outDown     = tg.gamepadButtonDown(b.gamepadIndex, b.button);
+            outPressed  = tg.gamepadButtonPressed(b.gamepadIndex, b.button);
+            outReleased = tg.gamepadButtonReleased(b.gamepadIndex, b.button);
+            outValue    = outDown ? 1.0f : 0.0f;
         }
         break;
     }
     case BindingType::GamepadAxis: {
         // Axis-as-button. Value = scaled magnitude past threshold.
-        // Press/release edges are NOT set here; ActionMap computes them
-        // from the action's previous "down" state so that smooth axis
+        // Press/release edges are NOT set here; ActionMap::update() derives
+        // them from the action's previous "down" state so smooth axis
         // crossings behave as single edges.
         auto evalPad = [&](int pad) {
             if (!tg.gamepadConnected(pad)) return;
             const float raw = tg.gamepadAxis(pad, b.axis) * b.axisDirection;
             if (raw > b.axisThreshold) {
-                const float denom = 1.0f - b.axisThreshold;
+                const float denom  = 1.0f - b.axisThreshold;
                 const float scaled = (denom > 1.0e-6f)
                                      ? (raw - b.axisThreshold) / denom
                                      : 1.0f;
@@ -174,8 +179,11 @@ void ActionMap::update(const KeyboardMouse& km, const TouchGamepad& tg, float dt
         float bestValue   = 0.0f;
 
         for (const ActionBinding& b : data.bindings) {
-            bool bDown = false, bPressed = false, bReleased = false;
-            float bValue = 0.0f;
+            bool  bDown     = false;
+            bool  bPressed  = false;
+            bool  bReleased = false;
+            float bValue    = 0.0f;
+
             evalBinding(b, km, tg, bDown, bPressed, bReleased, bValue);
 
             anyDown     = anyDown     || bDown;
@@ -187,8 +195,8 @@ void ActionMap::update(const KeyboardMouse& km, const TouchGamepad& tg, float dt
         // Synthesize edges from down-state transitions. This covers:
         //   - axis-as-button crossings (which don't report edges themselves)
         //   - multiple bindings where one key replaces another mid-press
-        if (!prev.down && anyDown)  anyPressed  = true;
-        if (prev.down && !anyDown)  anyReleased = true;
+        if (!prev.down && anyDown) anyPressed  = true;
+        if ( prev.down && !anyDown) anyReleased = true;
 
         ActionState next;
         next.down          = anyDown;
@@ -204,14 +212,6 @@ void ActionMap::update(const KeyboardMouse& km, const TouchGamepad& tg, float dt
 // ----------------------------------------------------------------------------
 // Queries
 // ----------------------------------------------------------------------------
-namespace {
-
-const ActionState* findState(
-    const std::unordered_map<std::string, struct ActionMap::ActionData>&, // unused
-    ...) = delete;
-
-} // namespace
-
 bool ActionMap::actionDown(const std::string& action) const {
     auto it = m_actions.find(action);
     if (it == m_actions.end()) return false;
@@ -243,7 +243,7 @@ bool ActionMap::actionBuffered(const std::string& action) const {
     auto it = m_actions.find(action);
     if (it == m_actions.end()) return false;
     const ActionState& s = it->second.state;
-    if (s.lastPressTime <= kNeverPressedTime * 0.5f) return false;
+    if (!hasBeenPressed(s.lastPressTime)) return false;
     return (m_time - s.lastPressTime) <= m_bufferWindow;
 }
 
@@ -251,7 +251,7 @@ bool ActionMap::consumeBuffered(const std::string& action) {
     auto it = m_actions.find(action);
     if (it == m_actions.end()) return false;
     ActionState& s = it->second.state;
-    if (s.lastPressTime <= kNeverPressedTime * 0.5f) return false;
+    if (!hasBeenPressed(s.lastPressTime)) return false;
     if ((m_time - s.lastPressTime) <= m_bufferWindow) {
         s.lastPressTime = kNeverPressedTime;
         return true;
@@ -265,7 +265,7 @@ float ActionMap::lastPressAge(const std::string& action) const {
         return std::numeric_limits<float>::infinity();
     }
     const ActionState& s = it->second.state;
-    if (s.lastPressTime <= kNeverPressedTime * 0.5f) {
+    if (!hasBeenPressed(s.lastPressTime)) {
         return std::numeric_limits<float>::infinity();
     }
     return m_time - s.lastPressTime;
@@ -275,11 +275,12 @@ float ActionMap::lastPressAge(const std::string& action) const {
 // Frame / clock
 // ----------------------------------------------------------------------------
 void ActionMap::beginFrame() {
-    // Nothing to do; per-frame state is cleared in endFrame().
+    // Nothing to do; per-frame edge flags are cleared in endFrame().
 }
 
 void ActionMap::endFrame() {
-    // Clear edge flags. Press time stays so buffered queries keep working.
+    // Clear edge flags. lastPressTime is preserved so buffered queries keep
+    // working across frame boundaries.
     for (auto& entry : m_actions) {
         entry.second.state.pressed  = false;
         entry.second.state.released = false;
