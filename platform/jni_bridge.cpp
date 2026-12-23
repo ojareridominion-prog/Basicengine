@@ -1,23 +1,17 @@
 /* ============================================================================
  * Basicengine - Android JNI bridge
  * ----------------------------------------------------------------------------
- * Entire body is wrapped in #ifdef __ANDROID__, so this translation unit is
- * effectively empty on other platforms (CMake already excludes it there).
+ * Entire body is wrapped in #ifdef __ANDROID__; CMake excludes this file on
+ * other platforms anyway.
  *
- * Provides:
- *   - Public C entry points: be_version_string / be_engine_init /
- *     be_engine_step / be_engine_shutdown (Rule 2).
- *   - JNI methods under Java_com_basicengine_NativeBridge_*:
- *       nativeInit()              - create backend
- *       nativeSurfaceChanged(w,h) - resize viewport
- *       nativeStep(dtSeconds)     - drive one frame
- *       nativeTouchEvent(...)     - touch input -> core/input_library
- *       nativeDestroy()           - tear down
+ * Routes:
+ *   - Touch  -> be::input::TouchGamepad::touchDown/touchMove/touchUp/touchCancel
+ *   - Size   -> be::input::Window::notifySurfaceCreated + notifyResize,
+ *               be::rendering::Renderer::setViewport
+ *   - Frame  -> be::rendering::Renderer::beginFrame/clear/endFrame/present
+ *               + input frame advance (KeyboardMouse/TouchGamepad/ActionMap)
  *
- * Logging: __android_log_print (logcat). If <android/log.h> is unavailable
- * (unusual, but guards against custom NDK setups), falls back to stderr.
- *
- * Java side contract (example):
+ * Java contract:
  *   package com.basicengine;
  *   public class NativeBridge {
  *       static native void nativeInit();
@@ -28,8 +22,8 @@
  *       static native void nativeDestroy();
  *   }
  *
- * Touch `action` values (caller splits MotionEvent into per-pointer events):
- *   0 = DOWN, 1 = UP, 2 = MOVE, 3 = CANCEL
+ * `action` values (per-pointer, as dispatched by MotionEvent's actionMasked):
+ *   0 = DOWN   1 = UP   2 = MOVE   3 = CANCEL   5 = POINTER_DOWN   6 = POINTER_UP
  * ========================================================================== */
 
 #ifdef __ANDROID__
@@ -51,54 +45,26 @@
 #endif
 
 #include "platform/export.h"
-#include "be/rendering/gfx_backend.hpp"
-#include "be/input/input_types.hpp"
+#include "be/rendering/renderer.hpp"
+#include "be/input/keyboard_mouse.hpp"
+#include "be/input/touch_gamepad.hpp"
+#include "be/input/action_map.hpp"
+#include "be/input/window.hpp"
 
 #include <cstdint>
 
 namespace {
 
-/* ----------------------------------------------------------------------------
- * Minimal per-platform state. Touch state is kept here so the JNI layer can
- * coalesce per-pointer events; when the input_library API is wired in, this
- * state is pushed through be::input::TouchGamepad (or equivalent).
- * -------------------------------------------------------------------------- */
 struct AndroidEngineState {
-    be::rendering::GfxBackend* backend = nullptr;
+    be::rendering::Renderer   renderer;
+    be::input::KeyboardMouse  keyboardMouse;
+    be::input::TouchGamepad   touchGamepad;
+    be::input::ActionMap      actionMap;
+    be::input::Window         window;
     bool initialized = false;
-    int  width  = 0;
-    int  height = 0;
-
-    struct TouchSlot {
-        bool    active    = false;
-        int32_t pointerId = -1;
-        float   x = 0.0f;
-        float   y = 0.0f;
-    };
-    TouchSlot touches[be::input::BE_MAX_TOUCH_POINTS];
 };
 
 AndroidEngineState g_state;
-
-/* Find (or allocate) a touch slot for the given pointerId.
- * Returns -1 when no free slot exists (or an existing slot can't be found
- * for a MOVE/UP/CANCEL). */
-int findOrAllocTouchSlot(int32_t pointerId, int action) {
-    for (int i = 0; i < be::input::BE_MAX_TOUCH_POINTS; ++i) {
-        if (g_state.touches[i].active &&
-            g_state.touches[i].pointerId == pointerId) {
-            return i;
-        }
-    }
-    if (action != 0) return -1;  // only DOWN may allocate a new slot
-    for (int i = 0; i < be::input::BE_MAX_TOUCH_POINTS; ++i) {
-        if (!g_state.touches[i].active) {
-            g_state.touches[i].pointerId = pointerId;
-            return i;
-        }
-    }
-    return -1;
-}
 
 } // namespace
 
@@ -111,120 +77,113 @@ BE_API const char* be_version_string(void) {
     return BE_VERSION_STRING;
 }
 
-/* Returns 0 on success, non-zero on failure. */
 BE_API int be_engine_init(int argc, char** argv) {
     (void)argc; (void)argv;
     if (g_state.initialized) return 0;
 
-    g_state.backend = be::rendering::createGfxBackend();
-    if (!g_state.backend) {
-        BE_LOGE("createGfxBackend() returned null");
+    if (!g_state.renderer.init()) {
+        BE_LOGE("Renderer::init() failed");
         return 1;
     }
+
+    be::input::WindowDesc desc;
+    desc.title  = "Basicengine";
+    desc.width  = 0;
+    desc.height = 0;
+    g_state.window.setDesc(desc);
+
     g_state.initialized = true;
     BE_LOGI("Basicengine %s initialized (backend: %s)",
-            BE_VERSION_STRING, g_state.backend->name());
+            BE_VERSION_STRING, g_state.renderer.backend()->name());
     return 0;
 }
 
 BE_API void be_engine_step(float dt) {
-    if (!g_state.backend) return;
+    if (!g_state.initialized) return;
 
-    g_state.backend->clearColor(0.1f, 0.2f, 0.3f, 1.0f);
-    be::rendering::ClearFlags flags;
-    g_state.backend->clear(flags);
-    g_state.backend->present();
+    g_state.window.onFrameBegin();
 
-    /* In a full integration, `g_state.touches[]` would be pushed into
-     * core/input_library here (edge-triggered "pressed"/"released" state is
-     * derived from the previous frame). */
-    (void)dt;
+    /* ---- Render ---------------------------------------------------------- */
+    g_state.renderer.beginFrame();
+    g_state.renderer.clear();
+    g_state.renderer.endFrame();
+    g_state.renderer.present();
+
+    /* ---- Advance input frames ------------------------------------------- */
+    g_state.keyboardMouse.endFrame();
+    g_state.touchGamepad.endFrame(dt);
+    g_state.actionMap.endFrame();
+
+    g_state.window.onFrameEnd();
 }
 
 BE_API void be_engine_shutdown(void) {
-    if (g_state.backend) {
-        delete g_state.backend;
-        g_state.backend = nullptr;
-    }
+    if (!g_state.initialized) return;
+
+    g_state.renderer.shutdown();
+    g_state.keyboardMouse.reset();
+    g_state.touchGamepad.reset();
+    g_state.actionMap.clearAll();
     g_state.initialized = false;
-    g_state.width  = 0;
-    g_state.height = 0;
-    for (auto& t : g_state.touches) {
-        t.active    = false;
-        t.pointerId = -1;
-    }
 }
 
 } // extern "C"
 
 /* ----------------------------------------------------------------------------
- * JNI methods. Names follow the standard Java_<package>_<Class>_<method>
- * convention; adjust the package/class segment if the Java side differs.
+ * JNI methods
  * -------------------------------------------------------------------------- */
 extern "C" {
 
 JNIEXPORT BE_API void JNICALL
-Java_com_basicengine_NativeBridge_nativeInit(JNIEnv* env, jclass /*clazz*/) {
-    (void)env;
+Java_com_basicengine_NativeBridge_nativeInit(JNIEnv* /*env*/, jclass /*clazz*/) {
     be_engine_init(0, nullptr);
 }
 
 JNIEXPORT BE_API void JNICALL
 Java_com_basicengine_NativeBridge_nativeSurfaceChanged(
-        JNIEnv* env, jclass /*clazz*/, jint width, jint height) {
-    (void)env;
-    g_state.width  = static_cast<int>(width);
-    g_state.height = static_cast<int>(height);
-    if (g_state.backend) {
-        g_state.backend->setViewport(0, 0, g_state.width, g_state.height);
-    }
-    BE_LOGI("Surface changed: %dx%d", g_state.width, g_state.height);
-    /* If this project later links EGL directly (rather than delegating it to
-     * the app), the EGL surface would be created/recreated here. */
+        JNIEnv* /*env*/, jclass /*clazz*/, jint width, jint height) {
+    g_state.window.notifySurfaceCreated();
+    g_state.window.notifyResize(static_cast<int>(width),
+                                static_cast<int>(height));
+    g_state.renderer.setViewport(0, 0,
+                                 static_cast<int>(width),
+                                 static_cast<int>(height));
+    BE_LOGI("Surface changed: %dx%d", static_cast<int>(width),
+                                      static_cast<int>(height));
 }
 
 JNIEXPORT BE_API void JNICALL
 Java_com_basicengine_NativeBridge_nativeStep(
-        JNIEnv* env, jclass /*clazz*/, jfloat dt) {
-    (void)env;
+        JNIEnv* /*env*/, jclass /*clazz*/, jfloat dt) {
     be_engine_step(static_cast<float>(dt));
 }
 
 JNIEXPORT BE_API void JNICALL
 Java_com_basicengine_NativeBridge_nativeTouchEvent(
-        JNIEnv* env, jclass /*clazz*/,
+        JNIEnv* /*env*/, jclass /*clazz*/,
         jint action, jint pointerId, jfloat x, jfloat y) {
-    (void)env;
-    const int slot = findOrAllocTouchSlot(pointerId, action);
-    if (slot < 0) return;
-
     switch (action) {
-        case 0: /* DOWN */
-            g_state.touches[slot].active = true;
-            g_state.touches[slot].x = static_cast<float>(x);
-            g_state.touches[slot].y = static_cast<float>(y);
+        case 0:  /* ACTION_DOWN */
+        case 5:  /* ACTION_POINTER_DOWN */
+            g_state.touchGamepad.touchDown(pointerId, x, y);
             break;
-        case 2: /* MOVE */
-            g_state.touches[slot].x = static_cast<float>(x);
-            g_state.touches[slot].y = static_cast<float>(y);
+        case 1:  /* ACTION_UP */
+        case 6:  /* ACTION_POINTER_UP */
+            g_state.touchGamepad.touchUp(pointerId);
             break;
-        case 1: /* UP */
-        case 3: /* CANCEL */
-            g_state.touches[slot].active    = false;
-            g_state.touches[slot].pointerId = -1;
+        case 2:  /* ACTION_MOVE */
+            g_state.touchGamepad.touchMove(pointerId, x, y);
+            break;
+        case 3:  /* ACTION_CANCEL */
+            g_state.touchGamepad.touchCancel(pointerId);
             break;
         default:
             break;
     }
-
-    /* TODO: forward to be::input::TouchGamepad once the input_library API is
-     * wired in. Slot indices map 1:1 to the active pointer set, which is the
-     * same representation the input library expects. */
 }
 
 JNIEXPORT BE_API void JNICALL
-Java_com_basicengine_NativeBridge_nativeDestroy(JNIEnv* env, jclass /*clazz*/) {
-    (void)env;
+Java_com_basicengine_NativeBridge_nativeDestroy(JNIEnv* /*env*/, jclass /*clazz*/) {
     be_engine_shutdown();
 }
 
