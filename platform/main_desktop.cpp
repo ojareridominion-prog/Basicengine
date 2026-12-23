@@ -6,18 +6,23 @@
  *   - Public C entry points (Rule 2): be_version_string / be_engine_init /
  *     be_engine_step / be_engine_shutdown.
  *
- * The consuming application may also link against this file and call
- * be_engine_init / be_engine_step / be_engine_shutdown directly, e.g. when
- * driving frames from its own windowing layer.
+ * This file is headless: no windowing or OS input pump lives here. Consumers
+ * that own a window (GLFW / SDL / Win32 / X11) link against this file, call
+ * be_engine_init() at startup, feed input into the be::input::* accumulators
+ * from their own window callbacks, then call be_engine_step(dt) once per
+ * frame. The step function advances render + input frames; interleaving game
+ * logic between input-setters and step is up to the consumer.
  *
- * Rule 1: this is a platform file, so standard-library headers (no OS/jni/
- * ObjC headers are included here) are used. The core does not see any of
- * this.
+ * The main() below is a smoke-test loop that runs headless (null GfxBackend
+ * via Renderer::init when GL headers are absent) and exits on SIGINT/SIGTERM.
  * ========================================================================== */
 
 #include "platform/export.h"
-#include "be/rendering/gfx_backend.hpp"
-#include "be/input/input_types.hpp"
+#include "be/rendering/renderer.hpp"
+#include "be/input/keyboard_mouse.hpp"
+#include "be/input/touch_gamepad.hpp"
+#include "be/input/action_map.hpp"
+#include "be/input/window.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -28,7 +33,17 @@
 namespace {
 
 std::atomic<bool> g_shutdownRequested{false};
-be::rendering::GfxBackend* g_backend = nullptr;
+
+struct DesktopEngineState {
+    be::rendering::Renderer   renderer;
+    be::input::KeyboardMouse  keyboardMouse;
+    be::input::TouchGamepad   touchGamepad;
+    be::input::ActionMap      actionMap;
+    be::input::Window         window;
+    bool initialized = false;
+};
+
+DesktopEngineState g_state;
 
 void onSignal(int /*signum*/) {
     g_shutdownRequested.store(true, std::memory_order_relaxed);
@@ -45,55 +60,64 @@ BE_API const char* be_version_string(void) {
     return BE_VERSION_STRING;
 }
 
-/* Returns 0 on success, non-zero on failure. */
 BE_API int be_engine_init(int argc, char** argv) {
     (void)argc; (void)argv;
-    if (g_backend) return 0;  // already initialized
+    if (g_state.initialized) return 0;
 
-    g_backend = be::rendering::createGfxBackend();
-    if (!g_backend) {
-        std::fprintf(stderr, "Basicengine: failed to create graphics backend\n");
+    if (!g_state.renderer.init()) {
+        std::fprintf(stderr, "Basicengine: Renderer::init() failed\n");
         return 1;
     }
+
+    be::input::WindowDesc desc;
+    desc.title  = "Basicengine";
+    desc.width  = 0;
+    desc.height = 0;
+    g_state.window.setDesc(desc);
+
+    g_state.initialized = true;
     std::fprintf(stdout, "Basicengine %s initialized (backend: %s)\n",
-                 BE_VERSION_STRING, g_backend->name());
+                 BE_VERSION_STRING, g_state.renderer.backend()->name());
     return 0;
 }
 
 BE_API void be_engine_step(float dt) {
-    if (!g_backend) return;
+    if (!g_state.initialized) return;
 
-    g_backend->clearColor(0.1f, 0.2f, 0.3f, 1.0f);
-    be::rendering::ClearFlags flags;
-    g_backend->clear(flags);
-    g_backend->present();
+    g_state.window.onFrameBegin();
 
-    (void)dt;
+    g_state.renderer.beginFrame();
+    g_state.renderer.clear();
+    g_state.renderer.endFrame();
+    g_state.renderer.present();
+
+    g_state.keyboardMouse.endFrame();
+    g_state.touchGamepad.endFrame(dt);
+    g_state.actionMap.endFrame();
+
+    g_state.window.onFrameEnd();
 }
 
 BE_API void be_engine_shutdown(void) {
-    if (g_backend) {
-        delete g_backend;
-        g_backend = nullptr;
-    }
+    if (!g_state.initialized) return;
+
+    g_state.renderer.shutdown();
+    g_state.keyboardMouse.reset();
+    g_state.touchGamepad.reset();
+    g_state.actionMap.clearAll();
+    g_state.initialized = false;
 }
 
 } // extern "C"
 
 /* ============================================================================
- * Desktop main()
- * ----------------------------------------------------------------------------
- * Fixed-timestep loop at 60 Hz:
- *   - variable frame time is accumulated into fixed 1/60 s steps
- *   - the frame is padded with a sleep to cap at ~60 FPS
- *   - `accumulator` is capped at 0.25 s to avoid the "spiral of death"
- *   - SIGINT / SIGTERM (and SIGBREAK on Windows) set the shutdown flag
+ * Desktop main() — headless smoke-test loop
  * ========================================================================== */
 int main(int argc, char** argv) {
     std::signal(SIGINT,  onSignal);
     std::signal(SIGTERM, onSignal);
 #ifdef SIGBREAK
-    std::signal(SIGBREAK, onSignal);  // Windows Ctrl+Break
+    std::signal(SIGBREAK, onSignal);
 #endif
 
     if (be_engine_init(argc, argv) != 0) {
@@ -101,8 +125,8 @@ int main(int argc, char** argv) {
     }
 
     using clock = std::chrono::steady_clock;
-    const double      fixedDt    = 1.0 / 60.0;
-    const auto        frameBudget = std::chrono::microseconds(16667);  // ~60 Hz
+    const double fixedDt     = 1.0 / 60.0;
+    const auto   frameBudget = std::chrono::microseconds(16667);  // ~60 Hz
 
     auto   last        = clock::now();
     double accumulator = 0.0;
@@ -114,7 +138,7 @@ int main(int argc, char** argv) {
             std::chrono::duration<double>(frameStart - last).count();
         last = frameStart;
 
-        if (frameTime > 0.25) frameTime = 0.25;  // spiral-of-death guard
+        if (frameTime > 0.25) frameTime = 0.25;   // spiral-of-death guard
         accumulator += frameTime;
 
         while (accumulator >= fixedDt) {
