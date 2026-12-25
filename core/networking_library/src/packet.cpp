@@ -10,7 +10,7 @@ namespace networking {
 // Wire format writes explicit LE integers; these sizes must match the
 // fixed-width types we serialize into.
 static_assert(sizeof(float)  == 4, "PacketWriter F32 requires 32-bit float");
-static_assert(sizeof(double) == 8, "PacketWriter F64 requires 64-bit double");
+static_assert(sizeof(double) == 8, "PacketWriter F64 requires 32-bit double");
 
 // ============================================================================
 // PacketWriter
@@ -176,10 +176,14 @@ bool PacketWriter::alignToByte() {
 std::vector<uint8_t> PacketWriter::takeData() {
     if (m_extBuffer) {
         std::vector<uint8_t> out(m_extBuffer, m_extBuffer + byteSize());
+        m_bitsWritten = 0;
+        m_ok = true;
+        std::memset(m_extBuffer, 0, m_capacity);
         return out;
     }
     std::vector<uint8_t> out = std::move(m_owned);
     m_bitsWritten = 0;
+    m_ok = true;
     m_owned.clear();
     return out;
 }
