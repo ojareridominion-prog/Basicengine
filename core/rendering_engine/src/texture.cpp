@@ -72,12 +72,23 @@ bool decodePPM(const std::vector<uint8_t>& data,
     if (maxVal != 255)    return false;
     if (w <= 0 || h <= 0) return false;
 
-    // Exactly one whitespace delimiter follows the maxval token, then raw data.
+    // Skip any trailing whitespace after maxval. Some tools emit CRLF.
+    while (pos < data.size() &&
+           (data[pos] == ' ' || data[pos] == '\t' ||
+            data[pos] == '\n' || data[pos] == '\r')) {
+        ++pos;
+    }
     if (pos >= data.size()) return false;
-    ++pos;
 
-    const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h) * 3u;
-    if (pos + total > data.size()) return false;
+    // Reject huge/malicious headers before allocating.
+    constexpr size_t MAX_PIXELS = 64u * 1024u * 1024u;
+    const size_t pixelCount = static_cast<size_t>(w) * static_cast<size_t>(h);
+    if (pixelCount > MAX_PIXELS) return false;
+
+    const size_t total = pixelCount * 3u;
+    if (pos > data.size() || total > data.size() - pos) return false;
+
+    // Raw data starts at pos now.
     pixels.assign(data.begin() + static_cast<std::ptrdiff_t>(pos),
                   data.begin() + static_cast<std::ptrdiff_t>(pos + total));
     return true;
@@ -145,14 +156,19 @@ bool Texture::createFromData(GfxBackend* backend, const void* pixels,
     m_width   = desc.width;
     m_height  = desc.height;
 
-    backend->bindTexture(0, m_texture);
+    // Use a scratch texture unit so the upload path does not disturb the
+    // caller's active unit 0 binding. This assumes callers do not rely on
+    // texture unit 15 being untouched; that is extremely rare.
+    constexpr int SCRATCH_UNIT = 15;
+
+    backend->bindTexture(SCRATCH_UNIT, m_texture);
     backend->textureImage2D(desc.width, desc.height, desc.format, pixels);
     backend->textureSetFilter(desc.minFilter, desc.magFilter);
     backend->textureSetWrap(desc.wrapS, desc.wrapT);
     if (desc.generateMipmaps) {
         backend->textureGenerateMipmaps();
     }
-    backend->bindTexture(0, 0);
+    backend->bindTexture(SCRATCH_UNIT, 0);   // unbind scratch
     return true;
 }
 
@@ -183,6 +199,9 @@ bool Texture::createFromFile(GfxBackend* backend, const char* path,
     TextureDesc d = desc;
     d.width  = w;
     d.height = h;
+    // PPM P6 provides 8-bit RGB only; we always upload as RGB8 regardless of
+    // caller desc.format (which is intended for callers supplying their own
+    // pixels).
     d.format = TextureFormat::RGB8;
     return createFromData(backend, pixels.data(), d);
 }
