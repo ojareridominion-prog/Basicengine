@@ -772,7 +772,35 @@ RaycastHit raycastAABB(const math::Vec3& origin, const math::Vec3& dir,
         if (tmin > tmax) return hit;
     }
 
-    if (tmin < 0.0f || hitAxis < 0) return hit;
+    // If no slab advanced tmin, the origin is either inside the box or the
+    // ray never enters it going forward. In the inside case we still want a
+    // valid hit (convention: t = 0, point at origin, normal pointing back
+    // toward the ray origin — i.e. the opposite of the exit-face normal).
+    if (hitAxis < 0) {
+        float bestT = 1.0e30f;
+        int   bestAxis = 0;
+        float bestSign = 1.0f;
+        for (int i = 0; i < 3; ++i) {
+            if (std::fabs(d[i]) < 1.0e-8f) continue;
+            const float tExit = (d[i] > 0.0f) ? (bmax[i] - o[i]) / d[i]
+                                              : (bmin[i] - o[i]) / d[i];
+            if (tExit > 0.0f && tExit < bestT) {
+                bestT    = tExit;
+                bestAxis = i;
+                bestSign = (d[i] > 0.0f) ? 1.0f : -1.0f;
+            }
+        }
+        if (bestT > maxDistance) return hit;  // exit beyond maxDistance → miss
+
+        hit.hit    = true;
+        hit.t      = 0.0f;
+        hit.point  = origin;
+        hit.normal = { 0.0f, 0.0f, 0.0f };
+        (&hit.normal.x)[bestAxis] = -bestSign;
+        return hit;
+    }
+
+    if (tmin < 0.0f) return hit;
 
     hit.hit   = true;
     hit.t     = tmin;
@@ -807,44 +835,77 @@ RaycastHit raycastBox(const math::Vec3& origin, const math::Vec3& dir,
 RaycastHit raycastCapsule(const math::Vec3& origin, const math::Vec3& dir,
                           const math::Vec3& capPos, const math::Quat& capRot,
                           float radius, float halfHeight, float maxDistance) {
-    // Capsule = sphere swept along segment. Ray-capsule ≈ closest point
-    // between ray and segment; if distance < radius, approximate hit.
-    // For exact geometry, we test against the two end spheres and the
-    // cylindrical side; the closest-point approximation below is robust
-    // enough for gameplay queries and avoids transcendental math.
+    // Exact ray-capsule intersection: decompose into a finite cylinder (side
+    // surface) and two end spheres, and take the nearest valid hit.
+    const float dirLen = math::length(dir);
+    if (dirLen < 1.0e-8f) return RaycastHit{};
 
-    const math::Vec3 axis = math::rotate(capRot, math::Vec3{ 0.0f, 1.0f, 0.0f });
-    const math::Vec3 segA = capPos - axis * halfHeight;
-    const math::Vec3 segB = capPos + axis * halfHeight;
+    const math::Vec3  d   = dir / dirLen;
+    const float       maxT = maxDistance / dirLen;
 
-    const math::Vec3 d1 = dir;
-    const math::Vec3 d2 = segB - segA;
+    const math::Vec3 axis = math::normalize(math::rotate(capRot, math::Vec3{ 0.0f, 1.0f, 0.0f }));
+    const math::Vec3 a0   = capPos - axis * halfHeight;  // end-cap sphere A center
+    const math::Vec3 a1   = capPos + axis * halfHeight;  // end-cap sphere B center
 
-    // Compute the closest approach between the ray (as a long segment [0, maxDistance])
-    // and the capsule's segment.
-    const math::Vec3 rayEnd = origin + dir * maxDistance;
-    float s, t;
-    closestPointsSegments(origin, rayEnd, segA, segB, s, t);
+    RaycastHit best;
+    best.hit = false;
+    best.t   = maxT;
 
-    const math::Vec3 rayP = origin + d1 * (s * maxDistance);
-    const math::Vec3 segP = segA + d2 * t;
-    const math::Vec3 diff = segP - rayP;
-    const float distSq = math::lengthSquared(diff);
+    // (1) Infinite cylinder side, clipped to the segment span [-halfHeight, +halfHeight].
+    const math::Vec3 oc   = origin - capPos;
+    const float      ocAx = math::dot(oc, axis);
+    const float      dAx  = math::dot(d,  axis);
+    const math::Vec3 ocPerp = oc - axis * ocAx;
+    const math::Vec3 dPerp  = d  - axis * dAx;
 
-    RaycastHit hit;
-    if (distSq > radius * radius) return hit;
+    const float A = math::dot(dPerp, dPerp);
+    const float B = 2.0f * math::dot(ocPerp, dPerp);
+    const float C = math::dot(ocPerp, ocPerp) - radius * radius;
 
-    // Approximate the hit as the ray parameter where the ray is closest to
-    // the capsule axis (minus a small offset for the surface).
-    hit.hit = true;
-    hit.t   = s * maxDistance;
-    hit.point = origin + dir * hit.t;
-    if (distSq > 1.0e-8f) {
-        hit.normal = math::normalize(diff);
-    } else {
-        hit.normal = { 0.0f, 1.0f, 0.0f };
+    // Note: when A is tiny the ray is (near-)parallel to the capsule axis;
+    // the cylindrical side is degenerate for such rays, so we skip the
+    // quadratic and let the end-sphere tests handle any hit.
+    float cylT[2] = { 1.0e30f, 1.0e30f };
+    if (A > 1.0e-8f) {
+        const float disc = B * B - 4.0f * A * C;
+        if (disc >= 0.0f) {
+            const float sq = std::sqrt(disc);
+            cylT[0] = (-B - sq) / (2.0f * A);
+            cylT[1] = (-B + sq) / (2.0f * A);
+        }
     }
-    return hit;
+
+    for (int k = 0; k < 2; ++k) {
+        const float t = cylT[k];
+        if (t < 0.0f || t > best.t) continue;
+
+        const math::Vec3 p     = origin + d * t;
+        const float      along = math::dot(p - capPos, axis);
+        if (along < -halfHeight || along > halfHeight) continue;
+
+        best.hit    = true;
+        best.t      = t;
+        best.point  = p;
+        best.normal = math::normalize((p - capPos) - axis * along);  // radial outward
+        break;  // entry surface is the nearest one
+    }
+
+    // (2) End-cap spheres.
+    auto trySphere = [&](const math::Vec3& center) {
+        const RaycastHit sh = raycastSphere(origin, d, center, radius, best.t);
+        if (sh.hit) {
+            best.hit    = true;
+            best.t      = sh.t;
+            best.point  = sh.point;
+            best.normal = sh.normal;
+        }
+    };
+    trySphere(a0);
+    trySphere(a1);
+
+    // Convert t back into the caller's (un-normalized) dir scale.
+    if (best.hit) best.t = best.t * dirLen;
+    return best;
 }
 
 RaycastHit raycastShape(const math::Vec3& origin, const math::Vec3& dir,
