@@ -114,6 +114,8 @@ bool Shader::loadFromSource(GfxBackend* backend,
 bool Shader::loadFromFiles(GfxBackend* backend,
                            const char* vertexPath,
                            const char* fragmentPath) {
+    destroy();             // clear previous program before re-load
+    m_lastError.clear();
     std::string vsrc, fsrc, err;
     if (!readTextFile(vertexPath, vsrc, err)) {
         m_lastError = err;
