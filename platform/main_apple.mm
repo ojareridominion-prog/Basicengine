@@ -24,6 +24,39 @@
  * be_apple_attach_view's display-link installation by not calling it — but
  * the helper is safe to leave installed; it just short-circuits when no view
  * is attached.
+ *
+ * ----------------------------------------------------------------------------
+ * IMPORTANT: GL CONTEXT REQUIREMENT FOR THE DISPLAY-LINK / TIMER CALLBACKS
+ * ----------------------------------------------------------------------------
+ * be_engine_step issues GL commands. The CADisplayLink (iOS) / NSTimer (macOS)
+ * callbacks below fire on the main run loop, which does NOT guarantee that a
+ * GL/GLES context is current at that time:
+ *   - iOS:  Without an active GLKView/GLKViewController or an explicit
+ *           [EAGLContext setCurrentContext:ctx], GL calls do nothing (or
+ *           error). Prefer driving rendering from GLKViewController's
+ *           drawInRect (which makes the context current for you), OR call
+ *           [EAGLContext setCurrentContext:ctx] inside onTick before
+ *           be_engine_step.
+ *   - macOS: NSOpenGLContext may not be current on the main run loop outside
+ *           drawRect. Prefer driving rendering from NSOpenGLView's drawRect,
+ *           OR call [ctx makeCurrentContext] inside onTick before
+ *           be_engine_step.
+ * If you use the built-in CADisplayLink/NSTimer, YOU MUST ensure the context
+ * is current before be_engine_step runs.
+ *
+ * ----------------------------------------------------------------------------
+ * IMPORTANT: renderer.present() AND THE PRESENT HOOK
+ * ----------------------------------------------------------------------------
+ * be_engine_step ends by calling renderer.present(), which invokes the
+ * backend's present hook (installed via GfxBackend::setPresentHook). On Apple
+ * platforms this is a NO-OP unless the application installs a present hook on
+ * the backend — nothing in this file installs one. The application must
+ * either:
+ *   - Call [EAGLContext presentRenderbuffer:GL_RENDERBUFFER] (iOS) /
+ *     [NSOpenGLContext flushBuffer] (macOS) immediately AFTER be_engine_step
+ *     returns, or
+ *   - Install a present hook on the backend so renderer.present() performs the
+ *     swap/present.
  * ========================================================================== */
 
 #import <Foundation/Foundation.h>
@@ -139,6 +172,11 @@ BE_API void be_engine_step(float dt) {
 
     g_state.window.onFrameBegin();
 
+    // Update action bindings from this frame's accumulated input events.
+    // ActionMap only refreshes its state inside update(); endFrame() merely
+    // clears the pressed/released edges.
+    g_state.actionMap.update(g_state.keyboardMouse, g_state.touchGamepad, dt);
+
     g_state.renderer.beginFrame();
     g_state.renderer.clear();
     g_state.renderer.endFrame();
@@ -246,6 +284,14 @@ BE_API void be_apple_focus(bool focused) {
     }
     return self;
 }
+/* NOTE: be_engine_step issues GL commands. This callback fires on the main run
+ * loop, which does NOT guarantee a current GL/GLES context.
+ *   - iOS:  prefer to drive rendering from GLKViewController's drawInRect (which
+ *           makes the context current for you), OR call
+ *           [EAGLContext setCurrentContext:ctx] inside onTick before
+ *           be_engine_step.
+ * If you use the built-in CADisplayLink, YOU MUST ensure context-current before
+ * be_engine_step runs. */
 - (void)onTick:(CADisplayLink*)link {
     CFTimeInterval now = link.timestamp;
     float dt = static_cast<float>(now - self.lastTimestamp);
@@ -265,9 +311,19 @@ extern "C" BE_API int be_apple_attach_view(void* platformView) {
     if (!platformView) return 1;
     UIView* view = (UIView*)platformView;
     g_state.platformView = platformView;
+
+    /* view.bounds is in POINTS, but the GL/GLES framebuffer and the viewport
+     * we hand to Renderer::setViewport must be in BACKING PIXELS. On Retina
+     * displays the backing scale factor is 2x (or 3x on some iPhones); using
+     * points would leave the viewport covering only the bottom-left quarter of
+     * the framebuffer. Multiply by the backing scale. */
     const CGRect bounds = view.bounds;
-    be_apple_resize(static_cast<int>(bounds.size.width),
-                    static_cast<int>(bounds.size.height));
+    const CGFloat scale = view.window
+        ? view.window.screen.scale
+        : [UIScreen mainScreen].scale;
+    be_apple_resize(static_cast<int>(bounds.size.width  * scale),
+                    static_cast<int>(bounds.size.height * scale));
+
     g_state.window.notifySurfaceCreated();
     if (!g_displayLink) {
         g_displayLink = [[BEiOSDisplayLink alloc] init];
@@ -309,6 +365,12 @@ extern "C" BE_API void be_apple_detach_view(void) {
     }
     return self;
 }
+/* NOTE: be_engine_step issues GL commands. This callback fires on the main run
+ * loop, which does NOT guarantee a current GL/GLES context.
+ *   - macOS: prefer to drive rendering from NSOpenGLView's drawRect, OR call
+ *            [ctx makeCurrentContext] inside onTick before be_engine_step.
+ * If you use the built-in NSTimer, YOU MUST ensure context-current before
+ * be_engine_step runs. */
 - (void)onTick:(NSTimer*)timer {
     (void)timer;
     CFTimeInterval now = CACurrentMediaTime();
@@ -329,9 +391,19 @@ extern "C" BE_API int be_apple_attach_view(void* platformView) {
     if (!platformView) return 1;
     NSView* view = (NSView*)platformView;
     g_state.platformView = platformView;
+
+    /* view.bounds is in POINTS, but the GL framebuffer and the viewport we
+     * hand to Renderer::setViewport must be in BACKING PIXELS. On Retina Macs
+     * the backing scale factor is 2x; using points would leave the viewport
+     * covering only the bottom-left quarter of the framebuffer. Multiply by
+     * the backing scale. */
     const NSRect bounds = view.bounds;
-    be_apple_resize(static_cast<int>(bounds.size.width),
-                    static_cast<int>(bounds.size.height));
+    const CGFloat scale = view.window
+        ? view.window.backingScaleFactor
+        : 1.0;
+    be_apple_resize(static_cast<int>(bounds.size.width  * scale),
+                    static_cast<int>(bounds.size.height * scale));
+
     g_state.window.notifySurfaceCreated();
     if (!g_displayLink) {
         g_displayLink = [[BEmacOSDisplayLink alloc] init];
