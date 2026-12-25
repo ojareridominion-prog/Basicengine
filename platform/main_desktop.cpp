@@ -2,9 +2,10 @@
  * Basicengine - desktop entry point (Windows / Linux / other UNIX)
  * ----------------------------------------------------------------------------
  * Provides:
- *   - main() with a fixed-timestep loop and graceful SIGINT/SIGTERM shutdown.
  *   - Public C entry points (Rule 2): be_version_string / be_engine_init /
  *     be_engine_step / be_engine_shutdown.
+ *   - An opt-in headless smoke-test main() with a fixed-timestep loop and
+ *     graceful SIGINT/SIGTERM shutdown.
  *
  * This file is headless: no windowing or OS input pump lives here. Consumers
  * that own a window (GLFW / SDL / Win32 / X11) link against this file, call
@@ -13,8 +14,21 @@
  * frame. The step function advances render + input frames; interleaving game
  * logic between input-setters and step is up to the consumer.
  *
- * The main() below is a smoke-test loop that runs headless (null GfxBackend
- * via Renderer::init when GL headers are absent) and exits on SIGINT/SIGTERM.
+ * The smoke-test main() below runs headless (null GfxBackend via
+ * Renderer::init when GL headers are absent) and exits on SIGINT/SIGTERM.
+ *
+ * main() gating:
+ *   - BE_BUILD_SHARED=ON (the default): the library is a .so/.dll/.dylib and
+ *     main() is excluded so the library exports only the C API (no `main`
+ *     symbol pollutes the shared object's symbol table). Consumers provide
+ *     their own main().
+ *   - A smoke-test executable can build this file with BE_BUILD_SMOKE_TEST
+ *     defined (or build statically) to compile the smoke-test main().
+ *
+ * NOTE: The SIGINT/SIGTERM/SIGBREAK handlers and the fixed-timestep smoke loop
+ * below are only active when main() is compiled and executed. Consumers that
+ * link the library and provide their own main() must install their own signal
+ * handling.
  * ========================================================================== */
 
 #include "platform/export.h"
@@ -86,6 +100,10 @@ BE_API void be_engine_step(float dt) {
 
     g_state.window.onFrameBegin();
 
+    // Refresh action bindings from this frame's accumulated input events
+    // BEFORE endFrame() clears the per-frame edges.
+    g_state.actionMap.update(g_state.keyboardMouse, g_state.touchGamepad, dt);
+
     g_state.renderer.beginFrame();
     g_state.renderer.clear();
     g_state.renderer.endFrame();
@@ -112,7 +130,14 @@ BE_API void be_engine_shutdown(void) {
 
 /* ============================================================================
  * Desktop main() — headless smoke-test loop
+ * ----------------------------------------------------------------------------
+ * Compiled only when building a smoke-test executable:
+ *   - !defined(BE_BUILD_SHARED)  (static build), or
+ *   - defined(BE_BUILD_SMOKE_TEST) (explicit opt-in).
+ * The default shared build (BE_BUILD_SHARED=ON) excludes main() so the library
+ * exports only the C API.
  * ========================================================================== */
+#if !defined(BE_BUILD_SHARED) || defined(BE_BUILD_SMOKE_TEST)
 int main(int argc, char** argv) {
     std::signal(SIGINT,  onSignal);
     std::signal(SIGTERM, onSignal);
@@ -156,3 +181,4 @@ int main(int argc, char** argv) {
     be_engine_shutdown();
     return 0;
 }
+#endif // !defined(BE_BUILD_SHARED) || defined(BE_BUILD_SMOKE_TEST)
