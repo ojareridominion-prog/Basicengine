@@ -36,6 +36,21 @@ Session::Session() = default;
 void Session::beginConnect() {
     if (m_state == SessionState::Disconnected ||
         m_state == SessionState::TimedOut) {
+        // Reset per-connection transport state — a new session starts fresh.
+        m_outgoingSeq        = 0;
+        m_lastAcked          = 0;
+        m_hasLastAcked       = false;
+        m_sendTimes.clear();
+
+        m_highestReceived    = 0;
+        m_receivedWindow     = 0;
+        m_hasReceivedAny     = false;
+        m_pendingAck         = false;
+
+        m_rttSeconds         = 0.0f;
+        m_hasRttSample       = false;
+        m_timeSinceLastHeartbeat = 0.0f;
+
         m_state = SessionState::Connecting;
     }
 }
@@ -71,6 +86,12 @@ uint32_t Session::nextOutgoingSequence() {
 }
 
 void Session::recordOutgoingPacket(uint32_t seq, float now) {
+    auto existing = m_sendTimes.find(seq);
+    if (existing != m_sendTimes.end()) {
+        existing->second = now;   // update timestamp, no eviction
+        return;
+    }
+
     constexpr size_t MAX_TRACKED = 256;
 
     // Evict the oldest tracked sequence if at capacity.
@@ -116,8 +137,11 @@ void Session::processAck(uint32_t ackedSeq, float now) {
         }
     }
 
-    m_lastAcked    = ackedSeq;
-    m_hasLastAcked = true;
+    // Keep lastAcked monotonic — delayed/out-of-order acks must not regress it.
+    if (!m_hasLastAcked || sequenceIsNewer(ackedSeq, m_lastAcked)) {
+        m_lastAcked    = ackedSeq;
+        m_hasLastAcked = true;
+    }
 }
 
 bool Session::processIncomingSequence(uint32_t seq) {
