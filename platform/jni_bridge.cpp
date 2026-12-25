@@ -22,6 +22,9 @@
  *       static native void nativeDestroy();
  *   }
  *
+ *   nativeStep must be called from GLSurfaceView.Renderer.onDrawFrame() (or another
+ *   callback where the EGL context is current on the calling thread).
+ *
  * `action` values (per-pointer, as dispatched by MotionEvent's actionMasked):
  *   0 = DOWN   1 = UP   2 = MOVE   3 = CANCEL   5 = POINTER_DOWN   6 = POINTER_UP
  * ========================================================================== */
@@ -98,10 +101,20 @@ BE_API int be_engine_init(int argc, char** argv) {
     return 0;
 }
 
+/* NOTE (contract):
+ *   be_engine_step() issues GL commands via the renderer. The caller MUST ensure
+ *   the EGL context is current on the calling thread before invoking it.
+ *   On Android, call nativeStep() from GLSurfaceView.Renderer.onDrawFrame() —
+ *   that callback guarantees a current EGL context on the render thread.
+ *   Calling it from other threads is undefined behaviour.
+ */
 BE_API void be_engine_step(float dt) {
     if (!g_state.initialized) return;
 
     g_state.window.onFrameBegin();
+
+    // Update input state + action bindings from this frame's accumulated events.
+    g_state.actionMap.update(g_state.keyboardMouse, g_state.touchGamepad, dt);
 
     /* ---- Render ---------------------------------------------------------- */
     g_state.renderer.beginFrame();
