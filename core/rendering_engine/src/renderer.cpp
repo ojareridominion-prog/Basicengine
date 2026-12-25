@@ -10,7 +10,13 @@
 namespace be {
 namespace rendering {
 
-Renderer::Renderer() = default;
+// Default-construct with a sane 1x1 viewport so that beginFrame()'s guard is
+// satisfied and projectionMatrix() never computes aspect == 0 before the
+// caller (or a window notification) establishes a real viewport.
+Renderer::Renderer()
+    : m_viewportW(1)
+    , m_viewportH(1)
+{}
 
 Renderer::~Renderer() { shutdown(); }
 
