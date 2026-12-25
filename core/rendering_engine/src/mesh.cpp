@@ -96,6 +96,7 @@ bool Mesh::create(GfxBackend* backend,
                   DataType    indexType) {
     destroy();
     if (!backend || !vertexData || vertexBytes == 0) return false;
+    if (layout.stride == 0) return false;   // no valid vertex stride
 
     m_backend     = backend;
     m_hasIndices  = (indexData != nullptr && indexCount > 0);
