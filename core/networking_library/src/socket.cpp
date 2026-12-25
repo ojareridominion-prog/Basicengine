@@ -232,6 +232,8 @@ void Socket::close() {
 SocketResult Socket::setNonBlocking(bool nonBlocking) {
     if (!m_valid) return SocketResult::NotOpen;
 
+    setError(0);
+
 #if defined(BE_PLATFORM_WINSOCK)
     u_long mode = nonBlocking ? 1 : 0;
     if (ioctlsocket(static_cast<SOCKET>(m_handle), FIONBIO, &mode) != 0) {
@@ -258,6 +260,8 @@ SocketResult Socket::setNonBlocking(bool nonBlocking) {
 SocketResult Socket::setReuseAddress(bool reuse) {
     if (!m_valid) return SocketResult::NotOpen;
 
+    setError(0);
+
 #if defined(BE_PLATFORM_WINSOCK)
     const int opt = reuse ? 1 : 0;
     if (setsockopt(static_cast<SOCKET>(m_handle), SOL_SOCKET, SO_REUSEADDR,
@@ -283,6 +287,8 @@ SocketResult Socket::setReuseAddress(bool reuse) {
 SocketResult Socket::bind(const Address& addr) {
     if (!m_valid) return SocketResult::NotOpen;
     if (!addr.isValid()) return SocketResult::InvalidAddress;
+
+    setError(0);
 
 #if defined(BE_PLATFORM_WINSOCK) || defined(BE_PLATFORM_POSIX)
     struct sockaddr_storage storage;
@@ -320,6 +326,8 @@ SocketResult Socket::sendTo(const Address& dst, const void* data, size_t len,
     if (!m_valid) return SocketResult::NotOpen;
     if (!data && len > 0) return SocketResult::Error;
     if (!dst.isValid()) return SocketResult::InvalidAddress;
+
+    setError(0);
 
 #if defined(BE_PLATFORM_WINSOCK) || defined(BE_PLATFORM_POSIX)
     struct sockaddr_storage storage;
@@ -367,6 +375,8 @@ SocketResult Socket::recvFrom(Address& outSrc, void* buffer, size_t bufSize,
     outBytesReceived = 0;
     if (!m_valid) return SocketResult::NotOpen;
     if (!buffer && bufSize > 0) return SocketResult::Error;
+
+    setError(0);
 
 #if defined(BE_PLATFORM_WINSOCK) || defined(BE_PLATFORM_POSIX)
     struct sockaddr_storage from;
@@ -420,6 +430,8 @@ SocketResult Socket::listen(const Address& addr, int backlog) {
     if (m_type != SocketType::TCP) return SocketResult::NotSupported;
     if (!addr.isValid()) return SocketResult::InvalidAddress;
 
+    setError(0);
+
 #if defined(BE_PLATFORM_WINSOCK) || defined(BE_PLATFORM_POSIX)
     // Auto-bind if the caller hasn't done so already.
     if (m_state == SocketState::Opened) {
@@ -451,6 +463,8 @@ SocketResult Socket::accept(Socket& outClient) {
     if (!m_valid) return SocketResult::NotOpen;
     if (m_state != SocketState::Listening) return SocketResult::Error;
 
+    setError(0);
+
 #if defined(BE_PLATFORM_WINSOCK) || defined(BE_PLATFORM_POSIX)
     struct sockaddr_storage peer;
     std::memset(&peer, 0, sizeof(peer));
@@ -466,6 +480,8 @@ SocketResult Socket::accept(Socket& outClient) {
         return err == WSAEWOULDBLOCK ? SocketResult::WouldBlock
                                      : SocketResult::Error;
     }
+    // Close any prior handle the caller's Socket was holding.
+    outClient.close();
     outClient.m_handle = static_cast<uintptr_t>(client);
 #  else
     socklen_t peerLen = sizeof(peer);
@@ -478,6 +494,8 @@ SocketResult Socket::accept(Socket& outClient) {
         return (err == EAGAIN || err == EWOULDBLOCK)
                    ? SocketResult::WouldBlock : SocketResult::Error;
     }
+    // Close any prior handle the caller's Socket was holding.
+    outClient.close();
     outClient.m_handle = static_cast<uintptr_t>(client);
 #  endif
 
@@ -496,6 +514,8 @@ SocketResult Socket::accept(Socket& outClient) {
 SocketResult Socket::connect(const Address& addr) {
     if (!m_valid) return SocketResult::NotOpen;
     if (!addr.isValid()) return SocketResult::InvalidAddress;
+
+    setError(0);
 
 #if defined(BE_PLATFORM_WINSOCK) || defined(BE_PLATFORM_POSIX)
     struct sockaddr_storage storage;
@@ -541,6 +561,8 @@ SocketResult Socket::send(const void* data, size_t len, size_t& outBytesSent) {
     if (m_state != SocketState::Connected) return SocketResult::Error;
     if (!data && len > 0) return SocketResult::Error;
 
+    setError(0);
+
 #if defined(BE_PLATFORM_WINSOCK)
     const int sent = ::send(static_cast<SOCKET>(m_handle),
                             static_cast<const char*>(data),
@@ -580,6 +602,8 @@ SocketResult Socket::recv(void* buffer, size_t bufSize,
     if (!m_valid) return SocketResult::NotOpen;
     if (m_state != SocketState::Connected) return SocketResult::Error;
     if (!buffer && bufSize > 0) return SocketResult::Error;
+
+    setError(0);
 
 #if defined(BE_PLATFORM_WINSOCK)
     const int received = ::recv(static_cast<SOCKET>(m_handle),
