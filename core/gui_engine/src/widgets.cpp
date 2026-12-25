@@ -11,6 +11,16 @@
  *
  * Any widget not called in a frame keeps its stored state but is excluded
  * from hitTest() and drawList() until it is called again.
+ *
+ * Keycode convention
+ * ------------------
+ * UIInput::keyDown / keyPressed are indexed 0..255 by a platform keycode
+ * (per widgets.hpp). The named constants below (K_TAB, K_SPACE, ...) match
+ * the VK-compatible numeric convention used by platforms that map to
+ * be::input::Key, whose enum ordering is laid out to align with these
+ * values (Tab=9, Enter=13, Shift=16, Escape=27, Space=32, Left=37,
+ * Right=39). If a platform backend ever chooses a different numeric
+ * mapping it must keep this ordering for keyboard nav to keep working.
  * ========================================================================== */
 
 #include "be/gui/widgets.hpp"
@@ -22,6 +32,21 @@
 
 namespace be {
 namespace gui {
+
+namespace {
+
+// Keycode conventions understood by UIInput (matches the be::input::Key
+// numeric ordering used by platform backends that map to be::input::Key).
+constexpr int K_TAB   = 9;   // be::input::Key::Tab
+constexpr int K_ENTER = 13;  // be::input::Key::Enter
+constexpr int K_SHIFT = 16;  // (be::input::Key has LeftShift/RightShift;
+                             //  keeping 16 as a generic Shift convention)
+constexpr int K_ESC   = 27;  // be::input::Key::Escape
+constexpr int K_SPACE = 32;  // be::input::Key::Space
+constexpr int K_LEFT  = 37;  // be::input::Key::Left
+constexpr int K_RIGHT = 39;  // be::input::Key::Right
+
+} // namespace
 
 // ============================================================================
 // FNV-1a 32-bit hash for makeId()
@@ -148,7 +173,7 @@ void UIContext::pushDrawList(Widget& w) {
 // ----------------------------------------------------------------------------
  * Full state machine documented in widgets.hpp.
  * Also supports keyboard activation when focused:
- *   Space / Enter (assumed keycodes 32 / 13) trigger click.
+ *   Space / Enter (K_SPACE / K_ENTER) trigger click.
  * ==========================================================================
  */
 Widget& UIContext::button(WidgetId id, const Rect& rect,
@@ -203,9 +228,9 @@ Widget& UIContext::button(WidgetId id, const Rect& rect,
 
     w.hasFocus = (m_focused == id);
 
-    // Keyboard activation (Space=32, Enter=13) when focused
+    // Keyboard activation (Space / Enter) when focused
     if (w.enabled && w.hasFocus && !w.clicked) {
-        if (m_input.keyPressed[32] || m_input.keyPressed[13]) {
+        if (m_input.keyPressed[K_SPACE] || m_input.keyPressed[K_ENTER]) {
             w.clicked = true;
         }
     }
@@ -274,9 +299,11 @@ Widget& UIContext::slider(WidgetId id, const Rect& rect,
                 applyMouseToValue();
             } else {
                 w.state = WidgetState::Hovered;
+                w.dragging = false;   // hovering does not mean dragging
             }
         } else {
             w.state = WidgetState::Normal;
+            w.dragging = false;       // not hovered -> not dragging
         }
     }
 
@@ -289,10 +316,10 @@ Widget& UIContext::slider(WidgetId id, const Rect& rect,
     // Keyboard nudging when focused (arrow keys)
     if (w.enabled && w.hasFocus) {
         const float step = (w.maxValue - w.minValue) * 0.01f;
-        if (m_input.keyPressed[37] /* Left */)  {
+        if (m_input.keyPressed[K_LEFT]) {
             w.value = math::clampf(w.value - step, w.minValue, w.maxValue);
         }
-        if (m_input.keyPressed[39] /* Right */) {
+        if (m_input.keyPressed[K_RIGHT]) {
             w.value = math::clampf(w.value + step, w.minValue, w.maxValue);
         }
     }
@@ -375,18 +402,17 @@ void UIContext::clearFocus() {
 // ============================================================================
 void UIContext::resolveFocusNav() {
     // Escape clears focus
-    if (m_input.keyPressed[27]) {
+    if (m_input.keyPressed[K_ESC]) {
         clearFocus();
     }
 
     // Tab cycles focus through focusable widgets touched this frame.
-    // Tab = 9; Shift+Tab is convention but we only have a "pressed" flag, so
-    // treat Shift (keycode 16) as reverse direction when held.
-    const bool tabPressed = m_input.keyPressed[9];
+    // Tab = K_TAB; Shift (K_SHIFT held) reverses direction.
+    const bool tabPressed = m_input.keyPressed[K_TAB];
     if (!tabPressed) return;
     if (m_focusOrder.empty()) return;
 
-    const bool reverse = m_input.keyDown[16]; // Shift held
+    const bool reverse = m_input.keyDown[K_SHIFT];
 
     // Find current focus position
     int curIdx = -1;
@@ -414,8 +440,9 @@ WidgetId UIContext::hitTest(const Vec2& point) const {
     int bestZ = -1;
     for (const Widget* w : m_drawList) {
         if (!w || !w->visible || !w->enabled) continue;
-        if (w->type == WidgetType::Label || w->type == WidgetType::Panel) {
-            // Non-interactive by default; skip
+        if (w->type == WidgetType::Label || w->type == WidgetType::Panel
+            || w->type == WidgetType::Menu) {
+            // Non-interactive (menu is a styled panel; per-item hits not modeled)
             continue;
         }
         if (!w->rect.contains(point)) continue;
