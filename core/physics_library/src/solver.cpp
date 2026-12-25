@@ -122,7 +122,18 @@ void solveContact(SolverBody& bodyA, SolverBody& bodyB,
         relVel = vB - vA;
 
         const math::Vec3 tangents[2] = { t1, t2 };
-        const float maxFriction = config.frictionCoefficient * std::fabs(cp.normalImpulse);
+        // Effective friction = combine(bodyA.friction, bodyB.friction), fall back to
+        // config.frictionCoefficient when both are zero (older callers that don't set
+        // per-body friction still get config behavior).
+        float effFriction;
+        const float sumF = bodyA.friction + bodyB.friction;
+        if (sumF > 1.0e-6f) {
+            effFriction = 0.5f * sumF;
+        } else {
+            effFriction = config.frictionCoefficient;
+        }
+        if (effFriction < 0.0f) effFriction = 0.0f;
+        const float maxFriction = effFriction * std::fabs(cp.normalImpulse);
 
         for (int ti = 0; ti < 2; ++ti) {
             const math::Vec3& t = tangents[ti];
