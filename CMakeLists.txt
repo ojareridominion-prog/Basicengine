@@ -128,19 +128,41 @@ if(ANDROID)
   endif()
 
 elseif(APPLE)
-  # Apple (iOS/macOS): Objective-C++ main, exclude jni_bridge / main_desktop
+  # Apple (iOS/tvOS/watchOS/macOS): Objective-C++ main
   enable_language(OBJCXX)
   list(APPEND BE_PLATFORM_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/platform/main_apple.mm")
 
+  # Determine which Apple platform we are building for.
+  #   iOS / tvOS       -> UIKit (UIView, CGRect, CADisplayLink)
+  #   macOS (Darwin)   -> Cocoa / AppKit
+  #   watchOS          -> WatchKit (not supported by main_apple.mm today; we
+  #                       include it in the UIKit branch to keep the check
+  #                       explicit and avoid silently linking nothing)
+  set(BE_APPLE_USE_UIKIT OFF)
+  if(CMAKE_SYSTEM_NAME STREQUAL "iOS" OR
+     CMAKE_SYSTEM_NAME STREQUAL "tvOS" OR
+     CMAKE_SYSTEM_NAME STREQUAL "watchOS")
+    set(BE_APPLE_USE_UIKIT ON)
+  endif()
+
   find_library(BE_LIB_FOUNDATION Foundation)
-  find_library(BE_LIB_COCOA      Cocoa)
   find_library(BE_LIB_METAL      Metal)
   find_library(BE_LIB_QUARTZCORE QuartzCore)
   if(BE_LIB_FOUNDATION) list(APPEND BE_PLATFORM_LIBS ${BE_LIB_FOUNDATION}) endif()
-  if(BE_LIB_COCOA)      list(APPEND BE_PLATFORM_LIBS ${BE_LIB_COCOA})      endif()
   if(BE_LIB_METAL)      list(APPEND BE_PLATFORM_LIBS ${BE_LIB_METAL})      endif()
   if(BE_LIB_QUARTZCORE) list(APPEND BE_PLATFORM_LIBS ${BE_LIB_QUARTZCORE}) endif()
+
+  if(BE_APPLE_USE_UIKIT)
+    # iOS/tvOS (and watchOS-by-convention): UIKit provides UIView/CGRect
+    # and CADisplayLink is in QuartzCore (already linked above).
+    find_library(BE_LIB_UIKIT UIKit)
+    if(BE_LIB_UIKIT) list(APPEND BE_PLATFORM_LIBS ${BE_LIB_UIKIT}) endif()
+  else()
+    # macOS: Cocoa (AppKit + Foundation umbrella) for NSWindow/NSView.
+    find_library(BE_LIB_COCOA Cocoa)
+    if(BE_LIB_COCOA) list(APPEND BE_PLATFORM_LIBS ${BE_LIB_COCOA}) endif()
+  endif()
 
 elseif(WIN32 OR UNIX)
   # Windows / Linux / other non-Android, non-Apple UNIX
@@ -258,5 +280,32 @@ endforeach()
 install(EXPORT BasicengineTargets
   FILE      BasicengineTargets.cmake
   NAMESPACE Basicengine::
+  DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Basicengine"
+)
+
+# ---------------------------------------------------------------------------
+# Optional: package config so consumers can use
+#   find_package(Basicengine CONFIG REQUIRED)
+#   target_link_libraries(app PRIVATE Basicengine::basicengine)
+# ---------------------------------------------------------------------------
+include(CMakePackageConfigHelpers)
+
+write_basic_package_version_file(
+  "${CMAKE_CURRENT_BINARY_DIR}/BasicengineConfigVersion.cmake"
+  VERSION       ${PROJECT_VERSION}
+  COMPATIBILITY SameMajorVersion
+)
+
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/BasicengineConfig.cmake"
+"# Basicengine package configuration\n"
+"include(CMakeFindDependencyMacro)\n"
+"if(NOT TARGET Basicengine::basicengine)\n"
+"  include(\"\${CMAKE_CURRENT_LIST_DIR}/BasicengineTargets.cmake\")\n"
+"endif()\n"
+)
+
+install(FILES
+  "${CMAKE_CURRENT_BINARY_DIR}/BasicengineConfig.cmake"
+  "${CMAKE_CURRENT_BINARY_DIR}/BasicengineConfigVersion.cmake"
   DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Basicengine"
 )
