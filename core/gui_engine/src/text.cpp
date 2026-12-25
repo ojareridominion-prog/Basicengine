@@ -42,6 +42,48 @@
 namespace be {
 namespace gui {
 
+namespace {
+
+// Decode one UTF-8 codepoint from `s` starting at `i`. Advances `i` past the
+// consumed bytes. On malformed input, consumes 1 byte and returns 0xFFFD
+// (replacement character).
+uint32_t utf8NextCodepoint(const std::string& s, size_t& i) {
+    const uint8_t b0 = static_cast<uint8_t>(s[i]);
+    if (b0 < 0x80u) { ++i; return b0; }
+
+    auto cont = [&](size_t k) -> bool {
+        return (k < s.size()) &&
+               ((static_cast<uint8_t>(s[k]) & 0xC0u) == 0x80u);
+    };
+
+    if ((b0 & 0xE0u) == 0xC0u && cont(i + 1)) {
+        const uint32_t cp = ((b0 & 0x1Fu) << 6)
+                          |  (static_cast<uint8_t>(s[i + 1]) & 0x3Fu);
+        i += 2;
+        return cp < 0x80u ? 0xFFFDu : cp;
+    }
+    if ((b0 & 0xF0u) == 0xE0u && cont(i + 1) && cont(i + 2)) {
+        const uint32_t cp = ((b0 & 0x0Fu) << 12)
+                          | ((static_cast<uint8_t>(s[i + 1]) & 0x3Fu) << 6)
+                          |  (static_cast<uint8_t>(s[i + 2]) & 0x3Fu);
+        i += 3;
+        return (cp < 0x800u) ? 0xFFFDu : cp;
+    }
+    if ((b0 & 0xF8u) == 0xF0u && cont(i + 1) && cont(i + 2) && cont(i + 3)) {
+        const uint32_t cp = ((b0 & 0x07u) << 18)
+                          | ((static_cast<uint8_t>(s[i + 1]) & 0x3Fu) << 12)
+                          | ((static_cast<uint8_t>(s[i + 2]) & 0x3Fu) << 6)
+                          |  (static_cast<uint8_t>(s[i + 3]) & 0x3Fu);
+        i += 4;
+        return (cp < 0x10000u) ? 0xFFFDu : cp;
+    }
+
+    ++i;
+    return 0xFFFDu;
+}
+
+} // namespace
+
 // ============================================================================
 // StubFontAtlas
 // ============================================================================
@@ -119,10 +161,12 @@ TextLayoutResult layoutText(const FontAtlas& atlas,
     // Helper: measure a run of codepoints
     auto measureRun = [&](size_t begin, size_t end) -> float {
         float w = 0.0f;
-        for (size_t k = begin; k < end; ++k) {
-            const uint32_t cp = static_cast<uint8_t>(text[k]);
-            const Glyph g = atlas.getGlyph(cp);
-            w += g.advance;
+        size_t k = begin;
+        while (k < end) {
+            const size_t k0 = k;
+            const uint32_t cp = utf8NextCodepoint(text, k);
+            (void)k0;
+            w += atlas.getGlyph(cp).advance;
         }
         return w;
     };
@@ -138,7 +182,9 @@ TextLayoutResult layoutText(const FontAtlas& atlas,
         }
 
         // Extract one "word": either a single space, or a maximal run of
-        // non-space/non-newline characters.
+        // non-space/non-newline characters. These are ASCII byte tests; a
+        // UTF-8 multibyte sequence never begins with 0x20 or 0x0A, so
+        // non-ASCII letters stay part of the word.
         size_t wordEnd = i;
         if (text[i] == ' ') {
             wordEnd = i + 1;
@@ -164,8 +210,9 @@ TextLayoutResult layoutText(const FontAtlas& atlas,
         // Break over-long words char-by-char when enabled
         if (cfg.breakLongWords && wordW > cfg.maxWidth &&
             !(text[i] == ' ')) {
-            for (size_t k = i; k < wordEnd; ++k) {
-                const uint32_t cp = static_cast<uint8_t>(text[k]);
+            size_t k = i;
+            while (k < wordEnd) {
+                const uint32_t cp = utf8NextCodepoint(text, k);
                 const Glyph g = atlas.getGlyph(cp);
                 if (cursorX > 0.0f && cursorX + g.advance > cfg.maxWidth) {
                     advanceLine();
@@ -183,18 +230,21 @@ TextLayoutResult layoutText(const FontAtlas& atlas,
             continue;
         }
 
-        // Emit the word glyph-by-glyph
-        for (size_t k = i; k < wordEnd; ++k) {
-            const uint32_t cp = static_cast<uint8_t>(text[k]);
-            const Glyph g = atlas.getGlyph(cp);
-            if (g.valid) {
-                PositionedGlyph pg;
-                pg.glyph = g;
-                pg.x = cursorX;
-                pg.y = cursorY;
-                result.glyphs.push_back(pg);
+        // Emit the word glyph-by-glyph (decoding UTF-8)
+        {
+            size_t k = i;
+            while (k < wordEnd) {
+                const uint32_t cp = utf8NextCodepoint(text, k);
+                const Glyph g = atlas.getGlyph(cp);
+                if (g.valid) {
+                    PositionedGlyph pg;
+                    pg.glyph = g;
+                    pg.x = cursorX;
+                    pg.y = cursorY;
+                    result.glyphs.push_back(pg);
+                }
+                cursorX += g.advance;
             }
-            cursorX += g.advance;
         }
         i = wordEnd;
     }
