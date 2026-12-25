@@ -35,13 +35,14 @@ Rect anchorRect(const Rect& parentRect,
     const float ax1 = parentRect.x + parentRect.w * anchors.maxX;
     const float ay1 = parentRect.y + parentRect.h * anchors.maxY;
 
-    // Offset (always applied)
+    // Offset (always applied, shifts the rect)
     const float ox = offset.x * s;
     const float oy = offset.y * s;
 
-    // Size: stretched axes use anchor spread; non-stretched use `size`
-    const float w = anchors.isStretchedX() ? (ax1 - ax0 + ox) : (size.x * s);
-    const float h = anchors.isStretchedY() ? (ay1 - ay0 + oy) : (size.y * s);
+    // Size: stretched axes use anchor spread (offset must NOT grow the rect);
+    // non-stretched use `size` (logical, scaled by dpiScale).
+    const float w = anchors.isStretchedX() ? (ax1 - ax0) : (size.x * s);
+    const float h = anchors.isStretchedY() ? (ay1 - ay0) : (size.y * s);
 
     return { ax0 + ox, ay0 + oy, w, h };
 }
@@ -78,14 +79,15 @@ Rect computeRect(const Rect& parentRect,
     const float maxW = props.maxSize.x * s;
     const float maxH = props.maxSize.y * s;
 
+    // Scale size ONCE to pixels here; anchorRect will receive dpiScale=1.0.
     Vec2 size = props.size;
     size.x = (minW > 0.0f) ? std::max(size.x * s, minW) : (size.x * s);
     size.y = (minH > 0.0f) ? std::max(size.y * s, minH) : (size.y * s);
     if (maxW > 0.0f && size.x > maxW) size.x = maxW;
     if (maxH > 0.0f && size.y > maxH) size.y = maxH;
 
-    // 3. Anchor placement
-    return anchorRect(anchorArea, props.anchors, props.offset, size, s);
+    // 3. Anchor placement (size is already pixel-space; dpiScale=1.0)
+    return anchorRect(anchorArea, props.anchors, props.offset, size, 1.0f);
 }
 
 // ----------------------------------------------------------------------------
