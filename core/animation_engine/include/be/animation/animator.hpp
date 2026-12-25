@@ -27,7 +27,7 @@
  *     setting speed=0 freezes both clip time and blend progress.
  * ========================================================================== */
 
-#include "be/animation/animator.hpp"
+#include "be/animation/types.hpp"
 #include "be/animation/clip.hpp"
 #include "be/animation/skeleton.hpp"
 #include "platform/export.h"
