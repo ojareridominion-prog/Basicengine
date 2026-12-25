@@ -128,11 +128,26 @@ RigidBody PhysicsWorld::makeBody(const BodyDesc& desc) const {
 }
 
 BodyId PhysicsWorld::createBody(const BodyDesc& desc) {
-    BodyId id = static_cast<BodyId>(m_slots.size());
-    BodySlot slot;
-    slot.body  = makeBody(desc);
-    slot.alive = true;
-    m_slots.push_back(slot);
+    // Reuse a dead slot if one exists, so m_slots does not grow unboundedly
+    // across spawn/despawn cycles. BodyId remains a slot index.
+    BodyId id = BE_INVALID_BODY_ID;
+    for (size_t i = 0; i < m_slots.size(); ++i) {
+        if (!m_slots[i].alive) {
+            id = static_cast<BodyId>(i);
+            break;
+        }
+    }
+
+    if (id == BE_INVALID_BODY_ID) {
+        id = static_cast<BodyId>(m_slots.size());
+        BodySlot slot;
+        slot.body  = makeBody(desc);
+        slot.alive = true;
+        m_slots.push_back(slot);
+    } else {
+        m_slots[id].body  = makeBody(desc);
+        m_slots[id].alive = true;
+    }
     return id;
 }
 
@@ -370,6 +385,12 @@ void PhysicsWorld::stepFixed() {
 
     // 4. Pre-solve: snapshot active bodies into SolverBody and record
     //    pre-solve relative normal velocities (for restitution).
+    //
+    //    Sleeping bodies are treated as static (invMass = 0, invI = 0) in
+    //    the solver so their awake neighbors react as if resting on a fixed
+    //    surface. The write-back step skips sleeping bodies, so any solver
+    //    impulses applied to them would otherwise be lost while still
+    //    "splitting" the impulse away from the awake partner.
     m_solverBodies.resize(m_slots.size());
     for (size_t i = 0; i < m_slots.size(); ++i) {
         SolverBody sb{};
@@ -378,13 +399,19 @@ void PhysicsWorld::stepFixed() {
             continue;
         }
         RigidBody& b = m_slots[i].body;
+        if (b.isStatic || b.isSleeping) {
+            sb.invMass = 0.0f;
+            // invInertiaWorld is zero-initialized by SolverBody{}; leave zero.
+        } else {
+            sb.invMass = b.invMass;
+            computeInvInertiaWorld(b.orientation, b.invInertiaLocal,
+                                   sb.invInertiaWorld);
+        }
         sb.linearVelocity  = b.linearVelocity;
         sb.angularVelocity = b.angularVelocity;
-        sb.invMass         = b.isStatic ? 0.0f : b.invMass;
         sb.restitution     = b.restitution;
         sb.friction        = b.friction;
         sb.isParticle      = b.isParticle;
-        computeInvInertiaWorld(b.orientation, b.invInertiaLocal, sb.invInertiaWorld);
         m_solverBodies[i] = sb;
     }
 
@@ -413,7 +440,8 @@ void PhysicsWorld::stepFixed() {
         }
     }
 
-    // 6. Write solved velocities back.
+    // 6. Write solved velocities back. Sleeping bodies are skipped — their
+    //    velocities must not be churned by the solver.
     for (size_t i = 0; i < m_slots.size(); ++i) {
         if (!m_slots[i].alive) continue;
         RigidBody& b = m_slots[i].body;
@@ -435,9 +463,16 @@ void PhysicsWorld::stepFixed() {
 int PhysicsWorld::step(float dt) {
     if (dt <= 0.0f || m_fixedDt <= 0.0f) return 0;
 
+    // Clamp accumulator and per-call step count to avoid spiral-of-death on
+    // long hitches (e.g. a multi-second first frame).
+    constexpr int   MAX_STEPS_PER_CALL = 8;
+    constexpr float MAX_ACCUMULATOR    = 8.0f * (1.0f / 60.0f);  // ≈ 0.133 s
+
     m_accumulator += dt;
+    if (m_accumulator > MAX_ACCUMULATOR) m_accumulator = MAX_ACCUMULATOR;
+
     int steps = 0;
-    while (m_accumulator >= m_fixedDt) {
+    while (m_accumulator >= m_fixedDt && steps < MAX_STEPS_PER_CALL) {
         stepFixed();
         m_accumulator -= m_fixedDt;
         ++steps;
