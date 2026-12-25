@@ -117,7 +117,8 @@ SourceId AudioMixer::play(const PlayParams& params) {
 
 SourceId AudioMixer::playSfx(const AudioClip* clip, float gain, bool loop) {
     PlayParams p;
-    // Build a shared_ptr that keeps the caller's clip alive while playing.
+    // Non-owning: caller's clip must outlive this voice's playback.
+    // The no-op deleter prevents double-free; it does not extend lifetime.
     p.clip = std::shared_ptr<const AudioClip>(clip, [](const AudioClip*){});
     p.gain = gain;
     p.loop = loop;
@@ -127,6 +128,8 @@ SourceId AudioMixer::playSfx(const AudioClip* clip, float gain, bool loop) {
 
 SourceId AudioMixer::playMusic(const AudioClip* clip, float gain, bool loop) {
     PlayParams p;
+    // Non-owning: caller's clip must outlive this voice's playback.
+    // The no-op deleter prevents double-free; it does not extend lifetime.
     p.clip = std::shared_ptr<const AudioClip>(clip, [](const AudioClip*){});
     p.gain = gain;
     p.loop = loop;
@@ -313,6 +316,7 @@ void AudioMixer::mix(float* output, size_t frames, uint32_t channels) {
 
         const float voiceGain = v.gain.load(std::memory_order_relaxed);
         const float pitch     = v.pitch.load(std::memory_order_relaxed);
+        const float effectivePitch = (pitch < 0.0f) ? 0.0f : pitch;
         const bool  loop      = v.loop.load(std::memory_order_relaxed);
         const bool  spatial   = v.spatial.load(std::memory_order_relaxed);
 
@@ -338,9 +342,15 @@ void AudioMixer::mix(float* output, size_t frames, uint32_t channels) {
             panRight     = so.panRight;
         }
 
-        const float totalGain = masterGain * busGain * voiceGain * distanceGain;
+        float busGainForVoice = busGain;
+        if (busIdx == static_cast<uint32_t>(BusType::Master)) {
+            // Master bus contributes masterGain already via `masterGain` below.
+            busGainForVoice = 1.0f;
+        }
+
+        const float totalGain = masterGain * busGainForVoice * voiceGain * distanceGain;
         mixVoice(v, output, frames, channels, totalGain, panLeft, panRight,
-                 pitch, loop, spatial);
+                 effectivePitch, loop, spatial);
     }
 }
 
@@ -399,9 +409,6 @@ void AudioMixer::mixVoice(Voice& v, float* out, size_t frames,
         } else {
             out[i * 2 + 0] += sL;
             out[i * 2 + 1] += sR;
-            for (uint32_t c = 2; c < outCh; ++c) {
-                out[i * outCh + c] += 0.0f;
-            }
         }
 
         v.cursor += static_cast<double>(pitch);
