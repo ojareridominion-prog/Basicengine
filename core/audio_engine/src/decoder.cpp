@@ -55,16 +55,21 @@ bool parseWav(const uint8_t* data, size_t size,
         const uint8_t* id        = data + pos;
         const uint32_t chunkSize = readU32LE(data + pos + 4);
         pos += 8;
-        if (pos + chunkSize > size) break;  // truncated chunk
+
+        // Record data chunk even if truncated, and clamp its size.
+        size_t recordSize = chunkSize;
+        if (pos + recordSize > size) recordSize = (size > pos) ? (size - pos) : 0;
+        if (std::memcmp(id, "data", 4) == 0 && recordSize > 0) {
+            pcmData = data + pos;
+            pcmSize = recordSize;
+        }
+        if (pos + chunkSize > size) break;  // now the "fmt " chunk cannot be truncated either
 
         if (std::memcmp(id, "fmt ", 4) == 0 && chunkSize >= 16) {
             audioFormat   = readU16LE(data + pos + 0);
             numChannels   = readU16LE(data + pos + 2);
             sampleRate    = readU32LE(data + pos + 4);
             bitsPerSample = readU16LE(data + pos + 14);
-        } else if (std::memcmp(id, "data", 4) == 0) {
-            pcmData = data + pos;
-            pcmSize = chunkSize;
         }
         pos += chunkSize;
         if (chunkSize & 1u) ++pos;  // word alignment
@@ -88,8 +93,8 @@ bool parseWav(const uint8_t* data, size_t size,
         float sample = 0.0f;
         switch (bitsPerSample) {
             case 8: {
-                const int8_t v = static_cast<int8_t>(src[0]);
-                sample = static_cast<float>(v) / 128.0f;
+                // 8-bit WAV PCM is unsigned [0..255], midpoint 128.
+                sample = static_cast<float>(static_cast<int>(src[0]) - 128) / 128.0f;
                 break;
             }
             case 16: {
